@@ -820,7 +820,66 @@ const WEX={"妻子":"hsk4-0006","老婆":"hsk4-0009","孩子":"hsk1-0032","爸�
 Object.values(EXS).forEach(e=>{if(!WSPR[e[0]])WSPR[e[0]]=[e[3],e[4],e[5]]});
 function exHTML(zh){const id=WEX[zh];const e=id&&EXS[id];if(!e)return"";return `<div class="ex tap" role="button" tabindex="0" data-say="${esc(e[0])}"><span class="eyebrow">예문</span><span class="zh" lang="zh-CN">${esc(e[0])}${SPKS}</span><span class="py">${esc(e[1])}</span><span class="ko">${esc(e[2])}</span></div>`}
 let spTimer=null, spPoll=null;
+/* 스프라이트 재생: 필요한 구간만 잘라 Web Audio로 재생 (폰에서 <audio> 탐색이 느리거나 위치를 잘못 알려 소리가 안 나던 문제 해결).
+   실패하면 예전 <audio> 방식(playSpriteEl)으로 넘어감. */
+const SPR_BYTES=new Map(); let waCtx=null, waSrc=null, waTok=0;
+const SPR_CAL=0.046;  // mp3 앞 여백(1105샘플/24kHz). 전체 디코드와 비교해 모든 스프라이트에서 46ms로 측정됨
+function sprBytes(url){
+  let p=SPR_BYTES.get(url);
+  if(!p){p=fetch(url).then(r=>{if(!r.ok)throw new Error("http "+r.status);return r.arrayBuffer()});p.catch(()=>SPR_BYTES.delete(url));SPR_BYTES.set(url,p);
+    while(SPR_BYTES.size>4)SPR_BYTES.delete(SPR_BYTES.keys().next().value);}
+  return p;
+}
+function mp3Hdr(b,q){
+  if(q+4>b.length||b[q]!==0xFF||(b[q+1]&0xE0)!==0xE0) return null;
+  const ver=(b[q+1]>>3)&3, lay=(b[q+1]>>1)&3, bri=b[q+2]>>4, sri=(b[q+2]>>2)&3, pad=(b[q+2]>>1)&1;
+  if(lay!==1||ver===1||bri===0||bri===15||sri===3) return null;
+  const v1=ver===3, sr=({3:[44100,48000,32000],2:[22050,24000,16000],0:[11025,12000,8000]})[ver][sri];
+  const br=(v1?[0,32,40,48,56,64,80,96,112,128,160,192,224,256,320]:[0,8,16,24,32,40,48,56,64,80,96,112,128,144,160])[bri]*1000;
+  return {len:Math.floor((v1?144:72)*br/sr)+pad, dur:(v1?1152:576)/sr, pad};
+}
+const SPR_INFO=new WeakMap();
+function mp3Info(buf){
+  if(SPR_INFO.has(buf)) return SPR_INFO.get(buf);
+  const b=new Uint8Array(buf); let p=0, r=null;
+  if(b[0]===0x49&&b[1]===0x44&&b[2]===0x33) p=10+((b[6]&127)<<21|(b[7]&127)<<14|(b[8]&127)<<7|(b[9]&127));
+  while(p<b.length-4&&p<200000&&!mp3Hdr(b,p)) p++;
+  const h=mp3Hdr(b,p);
+  if(h){ let s=""; for(let i=p+4;i<Math.min(b.length,p+48);i++) s+=String.fromCharCode(b[i]);
+    if(/Xing|Info/.test(s)) p+=h.len;
+    const a=mp3Hdr(b,p);  // 실제 소리 프레임 (고정 비트레이트·패딩 없음일 때만 위치 계산 가능)
+    if(a&&!a.pad&&mp3Hdr(b,p+a.len)&&mp3Hdr(b,p+a.len*50)) r={b, start:p, len:a.len, dur:a.dur}; }
+  SPR_INFO.set(buf,r); return r;
+}
+function waStop(){waTok++; if(waSrc){const s=waSrc;waSrc=null;try{s.onended=null;s.stop()}catch(e){}}}
 function playSprite(sp,fin){
+  const g=sp[0], k=(male?2:0)+(slow?1:0), st=sp[1+k*2], du=sp[2+k*2], url=`${male?"m":"f"}${slow?"s":""}-${g}.mp3`;
+  const AC=window.AudioContext||window.webkitAudioContext;
+  if(!AC||!window.fetch){playSpriteEl(sp,fin);return}
+  try{ waCtx=waCtx||new AC(); if(waCtx.state!=="running") waCtx.resume().catch(()=>{}); }catch(e){playSpriteEl(sp,fin);return}
+  waStop(); const tok=waTok;
+  const fallback=()=>{if(tok===waTok)playSpriteEl(sp,fin)};
+  sprBytes(url).then(buf=>{
+    if(tok!==waTok) return;
+    const f=mp3Info(buf);
+    if(!f){fallback();return}
+    const n0=Math.max(0,Math.floor((st-0.4)/f.dur)), n1=Math.ceil((st+du+0.45)/f.dur);
+    const a=f.start+n0*f.len, z=Math.min(buf.byteLength,f.start+n1*f.len);
+    if(!mp3Hdr(f.b,a)){fallback();return}
+    return waCtx.decodeAudioData(buf.slice(a,z)).then(ab=>{
+      if(tok!==waTok) return;
+      const s=waCtx.createBufferSource(); s.buffer=ab; s.connect(waCtx.destination);
+      const from=Math.max(0,st-0.1-n0*f.dur+SPR_CAL);
+      s.onended=()=>{if(waSrc===s)waSrc=null; fin()};
+      waSrc=s;
+      if(waCtx.state!=="running") waCtx.resume().catch(()=>{});
+      s.start(0,from,Math.min(du+0.3,Math.max(0.05,ab.duration-from)));
+      setTimeout(()=>{if(tok===waTok&&waSrc===s&&waCtx.state!=="running"){waStop();playSpriteEl(sp,fin)}},700);
+      setTimeout(()=>{if(tok===waTok&&waSrc===s){waStop();fin()}},(du+4)*1000);
+    });
+  }).catch(fallback);
+}
+function playSpriteEl(sp,fin){
   const g=sp[0], k=(male?2:0)+(slow?1:0), st=sp[1+k*2], du=sp[2+k*2], url=`${male?"m":"f"}${slow?"s":""}-${g}.mp3`, end=st+du+0.2;
   clearTimeout(spTimer); clearInterval(spPoll); player.onended=fin; player.onerror=()=>fin(); player.defaultPlaybackRate=1;
   const stop=()=>{clearInterval(spPoll);clearTimeout(spTimer);try{player.pause()}catch(e){} fin()};
@@ -830,7 +889,7 @@ function playSprite(sp,fin){
     const ready=()=>{try{player.pause()}catch(e){} go()}; if(player.readyState>=1) ready(); else player.addEventListener("loadedmetadata",ready,{once:true});}
   else go();
 }
-function stopAudio(){clearTimeout(spTimer);clearInterval(spPoll);try{player.pause()}catch(e){} try{speechSynthesis.cancel()}catch(e){} if(curFin){const f=curFin;curFin=null;f()}}
+function stopAudio(){waStop();clearTimeout(spTimer);clearInterval(spPoll);try{player.pause()}catch(e){} try{speechSynthesis.cancel()}catch(e){} if(curFin){const f=curFin;curFin=null;f()}}
 function ttsSpeak(text){
   stopAudio();
   return new Promise(res=>{
